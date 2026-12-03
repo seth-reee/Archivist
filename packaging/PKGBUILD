@@ -1,5 +1,5 @@
 pkgname=archivist
-pkgver=0.1.6
+pkgver=0.1.7
 pkgrel=1
 pkgdesc='Lightweight Qt archive manager for Omarchy'
 arch=('x86_64' 'aarch64')
@@ -10,7 +10,7 @@ optdepends=('qt6-wayland: native Wayland support' 'omarchy: automatic theme inte
 makedepends=('cmake' 'ninja' 'gcc' 'pkgconf')
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('b4638b50d65e8405d025c1356fb64ab10af7a41ce792779ad36d9943cae2388a')
+sha256sums=('443cb8199808a61dc16539393d5c23f10bf9ab46d779e36b48b85a86be60f2b9')
 
 build() {
   cmake -S "$srcdir/Archivist-$pkgver" -B "$srcdir/build-$pkgver" -G Ninja \
