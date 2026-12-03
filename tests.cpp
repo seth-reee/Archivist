@@ -201,5 +201,151 @@ int main(int argc, char **argv) {
     require(QFileInfo(staging + "/Project/nested/empty").isDir(), "stage empty folder");
     require(!QFileInfo::exists(staging + "/Project/staging"), "no recursive staging");
     require(!QFileInfo::exists(staging + "/Project/inside.zip"), "exclude existing output archive");
+
+    // Theme palette, contrast, fallback, and live icon-tinting tests.
+    const QByteArray previousThemeDir = qgetenv("ARCHIVIST_THEME_DIR");
+    auto restoreThemeEnv = [&] {
+        if (previousThemeDir.isNull()) qunsetenv("ARCHIVIST_THEME_DIR");
+        else qputenv("ARCHIVIST_THEME_DIR", previousThemeDir);
+    };
+    auto applyThemeToml = [&](const QString &slug, const QByteArray &toml) {
+        const QString dir = temp.path() + "/theme-" + slug;
+        require(QDir().mkpath(dir), "create test theme dir");
+        write(dir + "/colors.toml", toml);
+        qputenv("ARCHIVIST_THEME_DIR", dir.toUtf8());
+        applyOmarchyPalette(app);
+        QApplication::processEvents();
+    };
+    auto opaqueMeanLightness = [&](const QPixmap &pixmap) {
+        const QImage img = pixmap.toImage().convertToFormat(QImage::Format_ARGB32);
+        double sum = 0.0;
+        int count = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            for (int x = 0; x < img.width(); ++x) {
+                const QColor c = img.pixelColor(x, y);
+                if (c.alpha() > 128) {
+                    sum += c.lightnessF();
+                    ++count;
+                }
+            }
+        }
+        require(count > 0, "icon contains opaque pixels");
+        return sum / count;
+    };
+
+    // 1. Windows 2000 theme (also exercises double/single/bare hex and trailing comments).
+    applyThemeToml("win2k",
+        "mode = \"light\"\n"
+        "accent = \"#0a246a\" # classic navy\n"
+        "selection = '#0a246a'\n"
+        "selection_background = #0a246a # bare hex\n"
+        "selection_foreground = \"#ffffff\"\n"
+        "muted = \"#808080\"\n"
+        "background = \"#ffffff\"\n"
+        "dark_background = \"#d4d0c8\"\n"
+        "darker_background = \"#808080\"\n"
+        "lighter_background = \"#d4d0c8\"\n"
+        "foreground = \"#000000\"\n"
+        "dark_foreground = \"#808080\"\n"
+        "light_foreground = \"#404040\"\n");
+    {
+        const QPalette pal = app.palette();
+        require(pal.color(QPalette::Base) == QColor("#ffffff"), "win2k Base is white");
+        require(pal.color(QPalette::Window) == QColor("#d4d0c8"), "win2k Window is classic gray");
+        require(pal.color(QPalette::Button) == QColor("#d4d0c8"), "win2k Button is classic gray");
+        require(pal.color(QPalette::WindowText) == QColor("#000000"), "win2k WindowText is black");
+        require(pal.color(QPalette::Highlight) == QColor("#0a246a"), "win2k Highlight is navy");
+        require(pal.color(QPalette::HighlightedText) == QColor("#ffffff"), "win2k HighlightedText is white");
+        require(pal.color(QPalette::AlternateBase) != pal.color(QPalette::Base), "win2k AlternateBase has zebra stripe");
+        require(pal.color(QPalette::Disabled, QPalette::ButtonText) == QColor("#808080"), "win2k disabled text keeps #808080");
+        require(pal.color(QPalette::PlaceholderText) == QColor("#808080"), "win2k placeholder text is #808080");
+        require(pal.color(QPalette::ToolTipBase) == QColor("#ffffff") &&
+                pal.color(QPalette::ToolTipText) == QColor("#000000"), "win2k tooltip colors");
+        auto *titleIcon = window.findChild<QLabel *>("archivistTitleIcon");
+        require(titleIcon && !titleIcon->pixmap().isNull(), "header logo label has pixmap");
+        require(opaqueMeanLightness(titleIcon->pixmap()) < 0.2, "win2k header icon is dark-tinted");
+        const QPixmap hidpi = themedArchivistIcon(QColor("#ffffff"), 42, 2.0);
+        require(!hidpi.isNull() && hidpi.devicePixelRatio() == 2.0 &&
+                opaqueMeanLightness(hidpi) > 0.85, "themedArchivistIcon supports DPR and light tint");
+    }
+
+    // 2. Omarchy white theme (fixes invisible disabled buttons and black placeholder text).
+    applyThemeToml("white",
+        "mode = \"light\"\n"
+        "accent = \"#6e6e6e\"\n"
+        "selection = \"#c0c0c0\"\n"
+        "muted = \"#808080\"\n"
+        "background = \"#ffffff\"\n"
+        "dark_background = \"#f5f5f5\"\n"
+        "darker_background = \"#e8e8e8\"\n"
+        "lighter_background = \"#c0c0c0\"\n"
+        "foreground = \"#000000\"\n"
+        "dark_foreground = \"#c0c0c0\"\n"
+        "light_foreground = \"#000000\"\n");
+    {
+        const QPalette pal = app.palette();
+        require(pal.color(QPalette::Base) == QColor("#ffffff"), "white Base is #ffffff");
+        require(pal.color(QPalette::Window) == QColor("#f5f5f5"), "white Window is #f5f5f5");
+        require(pal.color(QPalette::Button) == QColor("#f5f5f5"), "white Button is #f5f5f5");
+        require(pal.color(QPalette::Highlight) == QColor("#c0c0c0"), "white Highlight is #c0c0c0");
+        require(pal.color(QPalette::HighlightedText) == QColor("#000000"), "white HighlightedText is black");
+        require(contrastRatio(pal.color(QPalette::Highlight), pal.color(QPalette::Base)) >= 1.35, "white selection is visible");
+        require(contrastRatio(pal.color(QPalette::Disabled, QPalette::ButtonText), pal.color(QPalette::Button)) >= 2.5,
+                "white disabled buttons are readable");
+        require(pal.color(QPalette::PlaceholderText) != pal.color(QPalette::Text) &&
+                contrastRatio(pal.color(QPalette::PlaceholderText), pal.color(QPalette::Base)) >= 2.5,
+                "white placeholder text is distinct and readable");
+    }
+
+    // 3. Minimal light theme omitting all secondary keys.
+    applyThemeToml("minimal-light",
+        "background = \"#ffffff\"\n"
+        "foreground = \"#000000\"\n");
+    {
+        const QPalette pal = app.palette();
+        require(pal.color(QPalette::Base) == QColor("#ffffff"), "minimal light Base");
+        require(pal.color(QPalette::Window).lightnessF() > 0.8 &&
+                pal.color(QPalette::Window) != pal.color(QPalette::Base), "minimal light derives light Window");
+        require(pal.color(QPalette::Button).lightnessF() > 0.8, "minimal light derives light Button");
+        require(pal.color(QPalette::Highlight) != pal.color(QPalette::Base) &&
+                contrastRatio(pal.color(QPalette::Highlight), pal.color(QPalette::Base)) >= 1.35,
+                "minimal light derives visible Highlight");
+        require(contrastRatio(pal.color(QPalette::HighlightedText), pal.color(QPalette::Highlight)) >= 4.5,
+                "minimal light HighlightedText has WCAG AA contrast");
+        require(contrastRatio(pal.color(QPalette::Disabled, QPalette::ButtonText), pal.color(QPalette::Window)) >= 2.5,
+                "minimal light disabled text is readable");
+        require(contrastRatio(pal.color(QPalette::PlaceholderText), pal.color(QPalette::Base)) >= 2.5,
+                "minimal light placeholder text is readable");
+        require(contrastRatio(pal.color(QPalette::Mid), pal.color(QPalette::Window)) >= 1.4,
+                "minimal light border is visible");
+    }
+
+    // 4. Dark theme (matte-black) + live icon reload back to light tint.
+    applyThemeToml("matte-black",
+        "mode = \"dark\"\n"
+        "accent = \"#e68e0d\"\n"
+        "selection = \"#2a2a2a\"\n"
+        "muted = \"#333333\"\n"
+        "background = \"#121212\"\n"
+        "dark_background = \"#0d0d0d\"\n"
+        "darker_background = \"#090909\"\n"
+        "lighter_background = \"#1e1e1e\"\n"
+        "foreground = \"#bebebe\"\n"
+        "dark_foreground = \"#555555\"\n"
+        "light_foreground = \"#8a8a8d\"\n");
+    {
+        const QPalette pal = app.palette();
+        require(pal.color(QPalette::Base) == QColor("#121212"), "matte-black Base");
+        require(pal.color(QPalette::Window) == QColor("#0d0d0d"), "matte-black Window");
+        require(pal.color(QPalette::Button) == QColor("#1e1e1e"), "matte-black Button");
+        require(pal.color(QPalette::Highlight) == QColor("#e68e0d"), "matte-black falls back to accent for Highlight");
+        require(contrastRatio(pal.color(QPalette::HighlightedText), pal.color(QPalette::Highlight)) >= 4.5,
+                "matte-black HighlightedText contrast");
+        auto *titleIcon = window.findChild<QLabel *>("archivistTitleIcon");
+        require(titleIcon && opaqueMeanLightness(titleIcon->pixmap()) > 0.65,
+                "live reload updates header icon to light tint on dark theme");
+    }
+
+    restoreThemeEnv();
     return 0;
 }

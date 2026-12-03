@@ -16,6 +16,8 @@ target_link_libraries(archivist PRIVATE Qt6::Widgets Qt6::Concurrent PkgConfig::
 
 enable_testing()
 add_executable(archivist_tests tests.cpp)
+qt_add_resources(archivist_tests "license" PREFIX "/" FILES LICENSE)
+qt_add_resources(archivist_tests "icon" PREFIX "/" FILES archivist.png)
 target_compile_definitions(archivist_tests PRIVATE ARCHIVIST_VERSION="${PROJECT_VERSION}")
 target_link_libraries(archivist_tests PRIVATE Qt6::Widgets Qt6::Concurrent PkgConfig::LIBARCHIVE)
 add_test(NAME archivist_tests COMMAND archivist_tests)

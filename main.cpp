@@ -29,6 +29,7 @@
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QImage>
 #include <QInputDialog>
 #include <QItemSelectionModel>
 #include <QLabel>
@@ -37,6 +38,7 @@
 #include <QLocale>
 #include <QMainWindow>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPalette>
 #include <QProcess>
 #include <QProgressBar>
@@ -60,6 +62,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <utility>
 #include <memory>
@@ -1051,92 +1054,200 @@ private:
 };
 
 QString themeFile() {
+    const QString overrideDir = qEnvironmentVariable("ARCHIVIST_THEME_DIR").trimmed();
+    if (!overrideDir.isEmpty()) return QDir(overrideDir).filePath("colors.toml");
     return QDir::homePath() + "/.local/state/omarchy/current/theme/colors.toml";
 }
 
-void applyOmarchyPalette(QApplication &app) {
-    QHash<QString, QColor> colors{
-        {"background", QColor("#121212")},
-        {"dark_background", QColor("#121212")},
-        {"lighter_background", QColor("#1e1e1e")},
-        {"foreground", QColor("#bebebe")},
-        {"light_foreground", QColor("#8a8a8d")},
-        {"dark_foreground", QColor("#555555")},
-        {"accent", QColor("#e68e0d")},
-        {"selection", QColor("#333333")},
-        {"muted", QColor("#333333")}
+double relativeLuminance(const QColor &color) {
+    auto linearize = [](double channel) {
+        return channel <= 0.03928 ? channel / 12.92 : std::pow((channel + 0.055) / 1.055, 2.4);
     };
+    return 0.2126 * linearize(color.redF()) +
+           0.7152 * linearize(color.greenF()) +
+           0.0722 * linearize(color.blueF());
+}
+
+double contrastRatio(const QColor &a, const QColor &b) {
+    const double l1 = relativeLuminance(a);
+    const double l2 = relativeLuminance(b);
+    return (std::max(l1, l2) + 0.05) / (std::min(l1, l2) + 0.05);
+}
+
+QColor blendColor(const QColor &a, const QColor &b, double ratio) {
+    ratio = std::clamp(ratio, 0.0, 1.0);
+    return QColor::fromRgbF(
+        a.redF() + (b.redF() - a.redF()) * ratio,
+        a.greenF() + (b.greenF() - a.greenF()) * ratio,
+        a.blueF() + (b.blueF() - a.blueF()) * ratio);
+}
+
+QPixmap themedArchivistIcon(const QColor &fg, int size, qreal dpr = 1.0) {
+    const qreal scale = dpr > 0.0 ? dpr : 1.0;
+    const int pixelSize = std::max(1, qRound(size * scale));
+    QImage source(":/archivist.png");
+    if (source.isNull()) return {};
+    QImage tinted = source.scaled(pixelSize, pixelSize, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                          .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    QPainter painter(&tinted);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(tinted.rect(), fg);
+    painter.end();
+    tinted.setDevicePixelRatio(scale);
+    QPixmap pixmap = QPixmap::fromImage(tinted);
+    pixmap.setDevicePixelRatio(scale);
+    return pixmap;
+}
+
+void applyOmarchyPalette(QApplication &app) {
+    QHash<QString, QColor> colors;
     QFile file(themeFile());
-    const QRegularExpression line(R"theme(^\s*([A-Za-z_]+)\s*=\s*"(#[0-9A-Fa-f]{6})")theme");
+    const QRegularExpression line(
+        R"theme(^\s*([A-Za-z0-9_]+)\s*=\s*(?:"(#[0-9A-Fa-f]{6})"|'(#[0-9A-Fa-f]{6})'|(#[0-9A-Fa-f]{6}))\s*(?:#.*)?$)theme");
     if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         while (!file.atEnd()) {
-            const auto match = line.match(QString::fromUtf8(file.readLine()));
-            if (match.hasMatch()) colors.insert(match.captured(1), QColor(match.captured(2)));
+            const auto match = line.match(QString::fromUtf8(file.readLine()).trimmed());
+            if (!match.hasMatch()) continue;
+            QString hex = match.captured(2);
+            if (hex.isEmpty()) hex = match.captured(3);
+            if (hex.isEmpty()) hex = match.captured(4);
+            const QColor parsed(hex);
+            if (parsed.isValid()) colors.insert(match.captured(1), parsed);
         }
     }
-    auto color = [&](const QString &key, QColor fallback) { return colors.value(key, fallback); };
+    auto color = [&](const QString &key, const QColor &fallback) {
+        return colors.contains(key) ? colors.value(key) : fallback;
+    };
+
     const QColor bg = color("background", QColor("#121212"));
-    const QColor panel = color("lighter_background", bg.lighter(115));
-    const QColor fg = color("foreground", QColor("#bebebe"));
-    const QColor accent = color("accent", QColor("#e68e0d"));
-    const QColor selection = accent;
-    const QColor selectionText = qGray(selection.rgb()) > 140 ? QColor(Qt::black) : QColor(Qt::white);
-    const QColor muted = color("muted", QColor("#333333"));
-    const QColor disabled = color("dark_foreground", QColor("#555555"));
-    QPalette palette = app.palette();
-    palette.setColor(QPalette::Window, bg);
+    const bool isLight = bg.lightnessF() >= 0.5;
+    const QColor fg = color("foreground", isLight ? QColor("#1f2328") : QColor("#bebebe"));
+    const QColor accent = color("accent", isLight ? QColor("#0969da") : QColor("#e68e0d"));
+    const QColor panel = color("dark_background", isLight ? blendColor(bg, fg, 0.05) : bg.darker(125));
+    const QColor surface = color("lighter_background", isLight ? blendColor(bg, fg, 0.08) : bg.lighter(135));
+    const QColor alternateBase = blendColor(bg, fg, 0.04);
+    const QColor button = isLight ? panel : surface;
+
+    QColor border;
+    if (colors.contains("muted") && contrastRatio(colors.value("muted"), panel) >= 1.4) {
+        border = colors.value("muted");
+    } else if (contrastRatio(surface, panel) >= 1.4) {
+        border = surface;
+    } else {
+        border = blendColor(panel, fg, 0.25);
+    }
+
+    QColor selection;
+    if (colors.contains("selection") && contrastRatio(colors.value("selection"), bg) >= 1.35) {
+        selection = colors.value("selection");
+    } else if (colors.contains("selection_background") &&
+               contrastRatio(colors.value("selection_background"), bg) >= 1.35) {
+        selection = colors.value("selection_background");
+    } else if (contrastRatio(accent, bg) >= 1.35) {
+        selection = accent;
+    } else {
+        selection = blendColor(accent, bg, 0.35);
+        if (contrastRatio(selection, bg) < 1.35) selection = blendColor(bg, fg, 0.25);
+    }
+
+    QColor selectionText;
+    if (colors.contains("selection_foreground") &&
+        contrastRatio(colors.value("selection_foreground"), selection) >= 4.5) {
+        selectionText = colors.value("selection_foreground");
+    } else {
+        const QColor candidates[] = {fg, bg, QColor(Qt::white), QColor(Qt::black)};
+        selectionText = candidates[0];
+        double best = contrastRatio(selectionText, selection);
+        for (int i = 1; i < 4; ++i) {
+            const double ratio = contrastRatio(candidates[i], selection);
+            if (ratio > best) {
+                best = ratio;
+                selectionText = candidates[i];
+            }
+        }
+    }
+
+    auto mutedText = [&](const QColor &surfaceBg) {
+        if (colors.contains("dark_foreground") &&
+            contrastRatio(colors.value("dark_foreground"), surfaceBg) >= 2.5) {
+            return colors.value("dark_foreground");
+        }
+        if (colors.contains("muted") && contrastRatio(colors.value("muted"), surfaceBg) >= 2.5) {
+            return colors.value("muted");
+        }
+        return blendColor(surfaceBg, fg, 0.6);
+    };
+    const QColor disabled = mutedText(panel);
+    const QColor placeholder = mutedText(bg);
+    const QColor link = contrastRatio(accent, panel) >= 3.0 ? accent : fg;
+    const QColor linkVisited = blendColor(link, fg, 0.25);
+    const QColor lightBevel = isLight ? bg : button.lighter(135);
+    const QColor darkBevel = isLight ? blendColor(panel, fg, 0.45)
+                                     : color("darker_background", panel.darker(140));
+
+    QPalette palette(button, panel);
+    palette.setColor(QPalette::Window, panel);
     palette.setColor(QPalette::WindowText, fg);
-    palette.setColor(QPalette::Base, panel);
-    palette.setColor(QPalette::AlternateBase, panel);
+    palette.setColor(QPalette::Base, bg);
+    palette.setColor(QPalette::AlternateBase, alternateBase);
     palette.setColor(QPalette::Text, fg);
-    palette.setColor(QPalette::Button, panel);
+    palette.setColor(QPalette::Button, button);
     palette.setColor(QPalette::ButtonText, fg);
+    palette.setColor(QPalette::BrightText, QColor(Qt::white));
     palette.setColor(QPalette::Highlight, selection);
     palette.setColor(QPalette::HighlightedText, selectionText);
-    palette.setColor(QPalette::ToolTipBase, panel);
+    palette.setColor(QPalette::Link, link);
+    palette.setColor(QPalette::LinkVisited, linkVisited);
+    palette.setColor(QPalette::ToolTipBase, bg);
     palette.setColor(QPalette::ToolTipText, fg);
-    palette.setColor(QPalette::PlaceholderText, color("light_foreground", fg.darker(120)));
+    palette.setColor(QPalette::PlaceholderText, placeholder);
+    palette.setColor(QPalette::Light, lightBevel);
+    palette.setColor(QPalette::Mid, border);
+    palette.setColor(QPalette::Dark, darkBevel);
     palette.setColor(QPalette::Disabled, QPalette::WindowText, disabled);
     palette.setColor(QPalette::Disabled, QPalette::Text, disabled);
     palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabled);
     app.setPalette(palette);
+    app.setWindowIcon(QIcon(themedArchivistIcon(fg, 64, app.devicePixelRatio())));
     app.setStyleSheet(QString(
         "QWidget { font-size: 13px; } "
         "QPushButton, QToolButton, QLineEdit, QComboBox, QSpinBox { padding: 7px 10px; border: 1px solid %1; border-radius: 6px; } "
         "QPushButton:hover, QToolButton:hover { border-color: %2; } "
         "QPushButton:disabled, QToolButton:disabled { color: %3; } "
         "QToolBar { spacing: 4px; border: none; } "
-        "QTableView { border: 1px solid %1; border-radius: 6px; gridline-color: %1; } "
-        "QHeaderView::section { background: %4; padding: 8px; border: none; border-bottom: 1px solid %1; } "
+        "QTableView { background-color: %7; alternate-background-color: %9; color: %8; border: 1px solid %1; border-radius: 6px; gridline-color: %1; } "
+        "QHeaderView::section { background: %4; color: %8; padding: 8px; border: none; border-bottom: 1px solid %1; } "
         "QTableView::item { padding: 5px; } QTableView::item:selected { background: %5; color: %6; } "
-        "QMenu { border: 1px solid %1; padding: 4px; } "
-        "QMenu::item { padding: 6px 24px 6px 10px; } QMenu::item:selected { background: %5; }")
-        .arg(muted.name(), accent.name(), disabled.name(), panel.name(), selection.name(), selectionText.name()));
+        "QMenu { background-color: %4; color: %8; border: 1px solid %1; padding: 4px; } "
+        "QMenu::item { padding: 6px 24px 6px 10px; } QMenu::item:selected { background: %5; color: %6; } "
+        "QToolTip { background-color: %7; color: %8; border: 1px solid %1; padding: 4px 6px; }")
+        .arg(border.name(), accent.name(), disabled.name(), button.name(), selection.name(),
+             selectionText.name(), bg.name(), fg.name(), alternateBase.name()));
 }
 
 class MainWindow : public QMainWindow {
 public:
     MainWindow() {
         setWindowTitle("Archivist");
-        setWindowIcon(QIcon(":/archivist.png"));
         resize(900, 600);
         auto *container = new QWidget;
         auto *layout = new QVBoxLayout(container);
         layout->setContentsMargins(20, 20, 20, 12);
         layout->setSpacing(12);
         auto *titleRow = new QHBoxLayout;
-        auto *titleIcon = new QLabel;
-        titleIcon->setPixmap(QPixmap(":/archivist.png").scaled(42, 42, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        titleIcon_ = new QLabel;
+        titleIcon_->setObjectName("archivistTitleIcon");
         auto *title = new QLabel("Archivist");
         QFont titleFont = title->font();
         titleFont.setBold(true);
         title->setFont(titleFont);
         auto *about = new QPushButton("About");
-        titleRow->addWidget(titleIcon);
+        titleRow->addWidget(titleIcon_);
         titleRow->addWidget(title);
         titleRow->addStretch();
         titleRow->addWidget(about);
         layout->addLayout(titleRow);
+        refreshThemeIcons();
 
         auto *bar = new QToolBar("Archive", container);
         bar->setMovable(false);
@@ -1256,6 +1367,24 @@ public:
         loading_ = false;
     }
 
+    void refreshThemeIcons() {
+        const QColor fg = qApp ? qApp->palette().color(QPalette::WindowText) : palette().color(QPalette::WindowText);
+        const qreal dpr = devicePixelRatioF();
+        if (titleIcon_) titleIcon_->setPixmap(themedArchivistIcon(fg, 42, dpr));
+        const QIcon icon(themedArchivistIcon(fg, 64, dpr));
+        setWindowIcon(icon);
+        if (qApp) qApp->setWindowIcon(icon);
+    }
+
+protected:
+    void changeEvent(QEvent *event) override {
+        QMainWindow::changeEvent(event);
+        if (event->type() == QEvent::ApplicationPaletteChange ||
+            event->type() == QEvent::PaletteChange) {
+            refreshThemeIcons();
+        }
+    }
+
 private:
     void showAbout() {
         QDialog dialog(this);
@@ -1266,7 +1395,8 @@ private:
         layout->setSpacing(10);
 
         auto *aboutIcon = new QLabel;
-        aboutIcon->setPixmap(QPixmap(":/archivist.png").scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        aboutIcon->setObjectName("archivistAboutIcon");
+        aboutIcon->setPixmap(themedArchivistIcon(qApp->palette().color(QPalette::WindowText), 72, devicePixelRatioF()));
         layout->addWidget(aboutIcon);
 
         auto *heading = new QLabel("Archivist " + qApp->applicationVersion());
@@ -1514,6 +1644,7 @@ private:
     bool dragging_ = false;
     std::vector<std::unique_ptr<QTemporaryDir>> dragFiles_;
     QString archivePath_;
+    QLabel *titleIcon_ = nullptr;
     QLabel *heading_ = nullptr;
     QTableView *table_ = nullptr;
     ArchiveTableModel *model_ = nullptr;
@@ -1534,7 +1665,6 @@ int main(int argc, char **argv) {
     app.setOrganizationName("Archivist");
     app.setApplicationName("Archivist");
     app.setApplicationVersion(ARCHIVIST_VERSION);
-    app.setWindowIcon(QIcon(":/archivist.png"));
     QSettings legacySettings("Archway", "Archway");
     QSettings settings;
     legacySettings.beginGroup("compression");
@@ -1544,10 +1674,12 @@ int main(int argc, char **argv) {
     settings.endGroup();
     legacySettings.endGroup();
     applyOmarchyPalette(app);
+    MainWindow window;
     QFileSystemWatcher watcher;
     auto refreshTheme = [&] {
         QTimer::singleShot(250, &app, [&] {
             applyOmarchyPalette(app);
+            window.refreshThemeIcons();
             watcher.removePaths(watcher.files());
             watcher.removePaths(watcher.directories());
             if (QFile::exists(themeFile())) watcher.addPath(themeFile());
@@ -1560,7 +1692,6 @@ int main(int argc, char **argv) {
     QObject::connect(&watcher, &QFileSystemWatcher::fileChanged, &app, refreshTheme);
     QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &app, refreshTheme);
     refreshTheme();
-    MainWindow window;
     window.show();
     if (argc > 1) {
         const QString path = QString::fromLocal8Bit(argv[1]);
